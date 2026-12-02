@@ -10,8 +10,7 @@ use crate::backend::priorities::{
 use crate::metadata_pins::MetadataPinRegistry;
 use crate::piece_waiter::PieceWaiterRegistry;
 
-const INITIAL_FIRST_BYTE_WINDOW_PIECES: i32 = 3;
-const URGENT_REASSERT_INTERVAL_MS: u64 = 250;
+const URGENT_REASSERT_INTERVAL_MS: u64 = 1000;
 
 pub(crate) struct LibtorrentDiskFileStream {
     handle: libtorrent_sys::LibtorrentHandle,
@@ -34,6 +33,7 @@ pub(crate) struct LibtorrentDiskFileStream {
     last_retry_wake: Instant,
     last_wait_log: Instant,
     last_prioritized_piece: i32,
+    deadlined_piece: i32,
     consecutive_waits: u32,
     last_blocked_replan: Instant,
     last_stall_reannounce: Instant,
@@ -88,6 +88,7 @@ impl LibtorrentDiskFileStream {
                 .checked_sub(Duration::from_secs(5))
                 .unwrap_or_else(Instant::now),
             last_prioritized_piece: -1,
+            deadlined_piece: -1,
             consecutive_waits: 0,
             last_blocked_replan: Instant::now()
                 .checked_sub(Duration::from_millis(BLOCKED_REPLAN_INTERVAL_MS))
@@ -128,12 +129,15 @@ impl LibtorrentDiskFileStream {
         }
 
         match intent {
-            // Cold starts only need a tiny head cluster before the first byte;
-            // seeks need the full configured cluster because players commonly
-            // pull several pieces immediately for demux/decode after the seek.
-            PlaybackIntent::DirectInitial | PlaybackIntent::HlsInitial => {
-                configured_forward_window.min(INITIAL_FIRST_BYTE_WINDOW_PIECES)
-            }
+            // While blocked before first byte, keep the wanted piece set tight so
+            // libtorrent puts all peers and Endgame Mode onto the blocking piece
+            // (instead of spreading bandwidth across read-ahead pieces). Once
+            // first bytes flow, first_read_logged flips to true and expands the
+            // full sequential read-ahead window.
+            PlaybackIntent::DirectInitial | PlaybackIntent::HlsInitial => 0,
+            PlaybackIntent::DirectSeek
+            | PlaybackIntent::HlsSeek
+            | PlaybackIntent::ContainerMetadata => configured_forward_window.min(1),
             _ => configured_forward_window,
         }
     }
@@ -169,14 +173,15 @@ impl LibtorrentDiskFileStream {
         missing
     }
 
-    /// Re-assert pinned metadata pieces at top priority with an immediate
-    /// deadline so a head stream's `set_file_priority` can't strip the rare
-    /// Cues/moov region while it is still downloading.
+    /// Re-assert pinned metadata pieces at top priority without repeatedly
+    /// resetting an active piece's libtorrent deadline.
     fn apply_pinned_metadata(&mut self, pinned_missing: &[i32]) {
         for &p in pinned_missing {
             if p >= self.first_piece && p <= self.last_piece && !self.handle.have_piece(p) {
                 self.handle.set_piece_priority(p, 7);
-                self.handle.set_piece_deadline(p, 0);
+                if p != self.deadlined_piece {
+                    self.handle.set_piece_deadline(p, 0);
+                }
             }
         }
     }
@@ -224,6 +229,15 @@ impl LibtorrentDiskFileStream {
         }
         self.last_prioritized_piece = piece;
 
+        // Internal metadata probes must not overwrite file baseline or clear
+        // active playback deadlines; only ensure the probed piece is wanted.
+        if matches!(self.playback_intent, PlaybackIntent::InternalProbe) {
+            if !self.handle.have_piece(piece) {
+                self.handle.set_piece_priority(piece, 7);
+            }
+            return;
+        }
+
         let priority_intent = self.priority_intent();
         let sequential_download = disk_backed_sequential_download(priority_intent);
         self.handle.set_sequential_download(sequential_download);
@@ -261,12 +275,20 @@ impl LibtorrentDiskFileStream {
         } else {
             7
         };
-        // Set the file's baseline (whole file at priority 1 for streaming so it
-        // stays "wanted" and the torrent never falsely finishes after the head;
-        // 7 for explicit downloads) first, then raise only the active forward
-        // window below. set_file_priority resets stale per-piece priorities so a
-        // previous request's window cannot keep unrelated pieces ahead.
-        let file_baseline = disk_backed_file_baseline_priority(priority_intent);
+        // Set the file's baseline first, then raise the active forward window.
+        // Blocking startup/seek/metadata intents use baseline 0 until first bytes
+        // flow so libtorrent focuses peers and Endgame Mode on the blocking piece;
+        // once playing (DirectSequential/HlsSequential), baseline 1 keeps the file
+        // minimally wanted for uninterrupted read-ahead.
+        let raw_baseline = disk_backed_file_baseline_priority(priority_intent);
+        let file_baseline = if raw_baseline == 0 && self.handle.have_piece(piece) {
+            1
+        } else {
+            raw_baseline
+        };
+        if file_baseline == 0 && self.deadlined_piece != piece && !self.handle.have_piece(piece) {
+            self.handle.clear_piece_deadlines();
+        }
         self.handle
             .set_file_priority(self.file_idx as i32, file_baseline);
         let deadline_jitter = (self.stream_id % 10) as i32 * 5;
@@ -279,12 +301,29 @@ impl LibtorrentDiskFileStream {
                     distance * 25 + deadline_jitter
                 };
                 self.handle.set_piece_priority(p, priority);
-                self.handle.set_piece_deadline(p, deadline);
+                if p != self.deadlined_piece {
+                    self.handle.set_piece_deadline(p, deadline);
+                }
+            }
+        }
+        // On cold startup before first bytes, keep the container tail piece
+        // (MKV Cues+Tags / MP4 moov) downloading in parallel behind piece 0.
+        if !self.first_read_logged
+            && matches!(
+                priority_intent,
+                PlaybackIntent::DirectInitial | PlaybackIntent::HlsInitial
+            )
+            && self.last_piece > piece
+            && !self.handle.have_piece(self.last_piece)
+        {
+            self.handle.set_piece_priority(self.last_piece, 7);
+            if self.last_piece != self.deadlined_piece {
+                self.handle.set_piece_deadline(self.last_piece, 50);
             }
         }
         self.reassert_requested_piece(piece, "initial-window");
-        // Re-assert pinned Cues/moov LAST so the set_file_priority above (and the
-        // baseline-0 wipe inside reassert) can't strip the rare tail region.
+        // Re-assert pinned Cues/moov LAST so the set_file_priority above
+        // can't strip the rare tail region.
         self.apply_pinned_metadata(&pinned_missing);
 
         tracing::debug!(
@@ -307,14 +346,21 @@ impl LibtorrentDiskFileStream {
         if piece < self.first_piece || piece > self.last_piece || self.handle.have_piece(piece) {
             return;
         }
+        if matches!(self.playback_intent, PlaybackIntent::InternalProbe) {
+            self.handle.set_piece_priority(piece, 7);
+            return;
+        }
 
         let priority_intent = self.priority_intent();
         let file_baseline = disk_backed_file_baseline_priority(priority_intent);
-        if file_baseline == 0 {
-            self.handle.set_file_priority(self.file_idx as i32, 0);
-        }
         self.handle.set_piece_priority(piece, 7);
-        self.handle.set_piece_deadline(piece, 0);
+        // Never overwrite an already-active piece's deadline: in libtorrent,
+        // repeated set_piece_deadline(piece, 0) calls bump i->deadline to
+        // time_now(), sorting the piece behind older time-critical pieces.
+        if self.deadlined_piece != piece {
+            self.handle.set_piece_deadline(piece, 0);
+            self.deadlined_piece = piece;
+        }
         self.last_urgent_reassert = Instant::now();
         self.urgent_reassert_count = self.urgent_reassert_count.saturating_add(1);
 
@@ -337,39 +383,43 @@ impl LibtorrentDiskFileStream {
         }
     }
 
-    /// Re-assert deadlines for a blocking piece and expand the window when the
-    /// stream keeps waiting. Without this, `prioritize_from`'s
-    /// `last_prioritized_piece` guard means deadlines are set exactly once per
-    /// piece, so a choked swarm can stall the stream indefinitely with no
-    /// recovery until the player itself times out and re-requests.
+    /// Re-assert priorities for a blocking piece and expand the window during
+    /// mid-stream playback stalls without resetting the active piece's deadline
+    /// or diluting Endgame Mode before the first byte is delivered.
     fn escalate_blocked_piece(&mut self, piece: i32) {
         if self.last_blocked_replan.elapsed() < Duration::from_millis(BLOCKED_REPLAN_INTERVAL_MS) {
             return;
         }
         self.last_blocked_replan = Instant::now();
 
+        if matches!(self.playback_intent, PlaybackIntent::InternalProbe) {
+            return;
+        }
+
         let priority_intent = self.priority_intent();
+        let file_baseline = disk_backed_file_baseline_priority(priority_intent);
+
+        // Before first bytes arrive (baseline 0), keep the wanted set focused on
+        // the blocking piece(s) so Endgame Mode rescues slow peer blocks quickly;
+        // only expand the forward window after playback bytes have started.
         let mut forward_window =
             disk_backed_forward_window_pieces_for(priority_intent, self.piece_length);
         forward_window = self.active_forward_window(priority_intent, forward_window);
-        if self.consecutive_waits >= 3 {
+        if self.first_read_logged && self.consecutive_waits >= 3 {
             forward_window = (forward_window * 2).min(63);
         }
 
-        let file_baseline = disk_backed_file_baseline_priority(priority_intent);
-        if file_baseline == 0 {
-            self.handle.set_file_priority(self.file_idx as i32, 0);
-        }
         for p in piece..=self.last_piece.min(piece + forward_window) {
             if !self.handle.have_piece(p) {
-                let distance = p - piece;
                 self.handle.set_piece_priority(p, 7);
-                self.handle.set_piece_deadline(p, distance * 25);
+                if p != self.deadlined_piece && self.first_read_logged {
+                    let distance = p - piece;
+                    self.handle.set_piece_deadline(p, distance * 25);
+                }
             }
         }
         self.reassert_requested_piece(piece, "blocked-replan");
-        // Keep pinned Cues/moov urgent (deadline 0) so they out-rank this
-        // window's read-ahead deadlines even though both sit at priority 7.
+        // Keep pinned Cues/moov urgent without resetting active deadlines.
         let pinned_missing = self.pinned_metadata_missing();
         self.apply_pinned_metadata(&pinned_missing);
 
@@ -574,6 +624,10 @@ impl tokio::io::AsyncRead for LibtorrentDiskFileStream {
         self.consecutive_waits = 0;
         if !self.first_read_logged {
             self.first_read_logged = true;
+            self.deadlined_piece = -1;
+            // Force prioritize_from below to run so file_baseline transitions
+            // from 0 (blocking focus) back to 1 (active sequential read-ahead).
+            self.last_prioritized_piece = -1;
             tracing::info!(
                 info_hash = %self.info_hash,
                 file_idx = self.file_idx,
@@ -606,6 +660,7 @@ impl tokio::io::AsyncSeek for LibtorrentDiskFileStream {
 
         self.current_pos = new_pos.min(self.file_size);
         self.last_prioritized_piece = -1;
+        self.deadlined_piece = -1;
         Ok(())
     }
 

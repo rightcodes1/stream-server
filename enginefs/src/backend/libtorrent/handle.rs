@@ -331,7 +331,11 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
             tracing::info!("get_file_reader: Resuming paused torrent for streaming");
             handle.resume();
         }
-        let actual_start_piece: i32;
+        let actual_start_piece = if piece_length > 0 {
+            ((global_file_offset + start_offset) / piece_length) as i32
+        } else {
+            first_piece
+        };
 
         // PRIORITY 255 = Internal reader (e.g., metadata inspection)
         // These should NOT modify piece priorities as they would conflict with playback
@@ -396,12 +400,16 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
         };
 
         if priority != 255 {
-            // Disk-backed streaming uses a strict baseline of 0 for cold
-            // playback/metadata requests. The explicit piece window below is
-            // raised immediately after this, which prevents stale/background
-            // file priority from downloading unrelated pieces while the player
-            // is blocked on one exact piece.
-            let file_baseline = self.file_baseline_priority_for(playback_intent);
+            // Disk-backed streaming uses baseline 0 while blocked on a missing
+            // startup/seek/metadata piece so libtorrent concentrates peers and
+            // Endgame Mode on that exact piece. If the requested piece is already
+            // verified on disk, keep baseline 1 so sequential read-ahead continues.
+            let raw_baseline = self.file_baseline_priority_for(playback_intent);
+            let file_baseline = if raw_baseline == 0 && handle.have_piece(actual_start_piece) {
+                1
+            } else {
+                raw_baseline
+            };
             tracing::debug!(
                 "get_file_reader: Setting file baseline priority {} for idx={} name={}",
                 file_baseline,
@@ -409,18 +417,6 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
                 file_info.path
             );
             handle.set_file_priority(file_idx as i32, file_baseline);
-        }
-        if needs_resume {
-            // Reannounce AFTER the file priority change above, not before: an
-            // announce sent while the newly-requested file is still priority 0
-            // (e.g. right after switching episodes, before this line runs) can
-            // report the torrent as a complete seed with nothing left to want,
-            // which gets back a worse/empty peer list from some trackers. This
-            // one-time, post-pause reannounce is not in the hot per-poll path
-            // (unlike wait_for_piece_ready / disk_stream::prioritize_from), so
-            // it doesn't need the same rate-limit cooldown.
-            handle.force_reannounce();
-            handle.force_dht_announce();
         }
 
         if priority != 255 {
@@ -436,19 +432,21 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
         }
 
         if !skip_prioritization {
-            // Calculate actual start piece
-            actual_start_piece = ((global_file_offset + start_offset) / piece_length) as i32;
-
+            let start_piece_missing = !handle.have_piece(actual_start_piece);
             if matches!(playback_intent, PlaybackIntent::DownloadFull)
-                || (matches!(self.storage_mode, LibtorrentStorageMode::MemoryOnly)
+                || (start_piece_missing
                     && matches!(
                         playback_intent,
                         PlaybackIntent::DirectInitial
                             | PlaybackIntent::DirectSeek
-                            | PlaybackIntent::DirectSequential
                             | PlaybackIntent::HlsInitial
                             | PlaybackIntent::HlsSeek
-                            | PlaybackIntent::HlsSequential
+                            | PlaybackIntent::ContainerMetadata
+                    ))
+                || (matches!(self.storage_mode, LibtorrentStorageMode::MemoryOnly)
+                    && matches!(
+                        playback_intent,
+                        PlaybackIntent::DirectSequential | PlaybackIntent::HlsSequential
                     ))
             {
                 handle.clear_piece_deadlines();
@@ -543,26 +541,41 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
                 let _ = handle.read_piece(actual_start_piece);
             }
 
-            // For initial playback, prefetch the container tail (the moov atom
-            // for MP4/MKV lives at the end of the file). A player almost always
-            // issues a ContainerMetadata probe against the last pieces right
-            // after starting. Keep this eager path memory-only: disk-backed
-            // cold starts must give the exact requested head piece the first
-            // shot, and background metadata inspection below starts after that
-            // head piece is ready.
-            if matches!(seek_type, SeekType::InitialPlayback)
-                && !matches!(self.storage_mode, LibtorrentStorageMode::DiskBacked)
-                && last_piece > actual_start_piece + applied_window_size
-            {
-                tracing::debug!("get_file_reader: Prefetching container tail metadata pieces");
-                // The moov atom can span a few pieces; prefetch the last few.
-                const TAIL_PREFETCH_PIECES: i32 = 4;
-                let tail_start = (last_piece - TAIL_PREFETCH_PIECES + 1).max(first_piece);
-                for (offset, p) in (tail_start..=last_piece).rev().enumerate() {
-                    if !handle.have_piece(p) {
-                        handle.set_piece_priority(p, 7);
-                        // Last piece most urgent, stepping back from 1200ms.
-                        handle.set_piece_deadline(p, 1_200 + offset as i32 * 50);
+            // For initial playback, prefetch the container tail (the moov atom /
+            // MKV Cues+Tags live at the end of the file). A player almost always
+            // issues a ContainerMetadata probe against the last piece right after
+            // reading byte 0; prefetching it in parallel with the head piece
+            // avoids a second cold-start stall.
+            if matches!(seek_type, SeekType::InitialPlayback) && last_piece > actual_start_piece {
+                let tail_pieces = if matches!(self.storage_mode, LibtorrentStorageMode::DiskBacked)
+                {
+                    if piece_length >= 4 * 1024 * 1024 {
+                        1
+                    } else {
+                        2
+                    }
+                } else if last_piece > actual_start_piece + applied_window_size {
+                    4
+                } else {
+                    0
+                };
+                if tail_pieces > 0 {
+                    tracing::debug!(
+                        tail_pieces,
+                        "get_file_reader: Prefetching container tail metadata pieces"
+                    );
+                    let tail_start = (last_piece - tail_pieces + 1).max(first_piece);
+                    let base_deadline =
+                        if matches!(self.storage_mode, LibtorrentStorageMode::DiskBacked) {
+                            50
+                        } else {
+                            1_200
+                        };
+                    for (offset, p) in (tail_start..=last_piece).rev().enumerate() {
+                        if p > actual_start_piece && !handle.have_piece(p) {
+                            handle.set_piece_priority(p, 7);
+                            handle.set_piece_deadline(p, base_deadline + offset as i32 * 50);
+                        }
                     }
                 }
             }
@@ -589,12 +602,18 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
             }
         } else {
             // Skip prioritization for internal readers or complete files
-            actual_start_piece = ((global_file_offset + start_offset) / piece_length) as i32;
             tracing::debug!(
                 "get_file_reader: Skipping prioritization (priority={}, is_complete={})",
                 priority,
                 is_complete
             );
+        }
+
+        if needs_resume {
+            // Reannounce AFTER piece priorities are raised so trackers never
+            // see the torrent as having 0 wanted bytes when baseline is 0.
+            handle.force_reannounce();
+            handle.force_dht_announce();
         }
 
         let stream_id = self
@@ -1105,7 +1124,7 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
             .checked_sub(std::time::Duration::from_secs(5))
             .unwrap_or_else(std::time::Instant::now);
 
-        let (piece, first_piece, last_piece, piece_length, file_size) = {
+        let (piece, first_piece, last_piece, piece_length, file_size, mut deadlined_pieces) = {
             let session = self.session.read().await;
             let mut handle = session
                 .find_torrent(&self.info_hash)
@@ -1165,7 +1184,26 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
                 consecutive_waits: 0,
                 first_byte_sent: false,
             });
-            let file_baseline = self.file_baseline_priority_for(intent);
+            let piece_missing = !handle.have_piece(piece);
+            let raw_baseline = self.file_baseline_priority_for(intent);
+            let file_baseline = if raw_baseline == 0 && !piece_missing {
+                1
+            } else {
+                raw_baseline
+            };
+            let mut deadlined_pieces = std::collections::HashSet::new();
+            if piece_missing
+                && matches!(
+                    intent,
+                    PlaybackIntent::DirectInitial
+                        | PlaybackIntent::DirectSeek
+                        | PlaybackIntent::HlsInitial
+                        | PlaybackIntent::HlsSeek
+                        | PlaybackIntent::ContainerMetadata
+                )
+            {
+                handle.clear_piece_deadlines();
+            }
             if matches!(self.storage_mode, LibtorrentStorageMode::DiskBacked) {
                 handle.set_file_priority(file_idx as i32, file_baseline);
             }
@@ -1173,6 +1211,23 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
                 if !handle.have_piece(assignment.piece_idx) {
                     handle.set_piece_priority(assignment.piece_idx, assignment.piece_priority);
                     handle.set_piece_deadline(assignment.piece_idx, assignment.deadline);
+                    deadlined_pieces.insert(assignment.piece_idx);
+                }
+            }
+            // Keep container tail (MKV Cues+Tags / MP4 moov) prioritized alongside
+            // the head piece during initial cold start so the follow-up tail probe
+            // does not stall after piece 0 finishes.
+            if matches!(self.storage_mode, LibtorrentStorageMode::DiskBacked)
+                && matches!(
+                    intent,
+                    PlaybackIntent::DirectInitial | PlaybackIntent::HlsInitial
+                )
+                && file_info.last_piece > piece
+                && !handle.have_piece(file_info.last_piece)
+            {
+                handle.set_piece_priority(file_info.last_piece, 7);
+                if deadlined_pieces.insert(file_info.last_piece) {
+                    handle.set_piece_deadline(file_info.last_piece, 50);
                 }
             }
             tracing::info!(
@@ -1192,6 +1247,7 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
                 file_info.last_piece,
                 piece_length,
                 file_info.size as u64,
+                deadlined_pieces,
             )
         };
 
@@ -1286,17 +1342,18 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
                         >= std::time::Duration::from_millis(DISK_READINESS_REASSERT_MS)
                 {
                     last_cluster_reassert = std::time::Instant::now();
-                    let file_baseline = self.file_baseline_priority_for(intent);
-                    if file_baseline == 0 {
-                        handle.set_file_priority(file_idx as i32, 0);
-                    }
+                    // Keep target pieces at top priority without resetting their
+                    // libtorrent deadlines (calling set_piece_deadline repeatedly
+                    // moves deadline to now() and pushes the piece behind older ones).
                     let cluster_end =
                         last_piece.min(piece + target_pieces.saturating_sub(1) as i32);
                     for p in piece..=cluster_end {
                         if !handle.have_piece(p) {
                             let distance = p.saturating_sub(piece);
                             handle.set_piece_priority(p, 7);
-                            handle.set_piece_deadline(p, distance * 10);
+                            if deadlined_pieces.insert(p) {
+                                handle.set_piece_deadline(p, distance * 10);
+                            }
                         }
                     }
                 }
@@ -1327,7 +1384,10 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
                                 assignment.piece_idx,
                                 assignment.piece_priority,
                             );
-                            handle.set_piece_deadline(assignment.piece_idx, assignment.deadline);
+                            if deadlined_pieces.insert(assignment.piece_idx) {
+                                handle
+                                    .set_piece_deadline(assignment.piece_idx, assignment.deadline);
+                            }
                         }
                     }
                 }

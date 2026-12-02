@@ -96,20 +96,18 @@ pub fn disk_backed_sequential_download(intent: PlaybackIntent) -> bool {
 pub fn disk_backed_file_baseline_priority(intent: PlaybackIntent) -> i32 {
     match intent {
         PlaybackIntent::DownloadFull | PlaybackIntent::DownloadRange => 7,
-        // Every streaming intent keeps the WHOLE file minimally wanted
-        // (priority 1). A baseline of 0 leaves only the forward window wanted, so
-        // once that small window verifies the torrent reports is_finished and
-        // drops to seeding/idle -- the download rate craters, read-ahead stops,
-        // and (with seeding disabled) the upload is throttled mid-stream. With
-        // baseline 1 the file stays "downloading" until it is actually complete;
-        // the forward window (priority 7 + deadlines) still concentrates
-        // bandwidth on the requested region, so seek/startup stay fast.
+        // Blocking cold-start, seek, and container-metadata (MKV Cues / MP4 moov)
+        // requests use baseline 0 until first bytes are delivered so libtorrent
+        // focuses 100% of peers and Endgame Mode on the blocking piece(s) instead
+        // of downloading the rest of the file first. Once first bytes flow, the
+        // stream transitions to DirectSequential/HlsSequential (baseline 1) so
+        // read-ahead continues without falsely marking the torrent finished.
         PlaybackIntent::DirectInitial
         | PlaybackIntent::DirectSeek
         | PlaybackIntent::HlsInitial
         | PlaybackIntent::HlsSeek
-        | PlaybackIntent::ContainerMetadata
-        | PlaybackIntent::DirectSequential
+        | PlaybackIntent::ContainerMetadata => 0,
+        PlaybackIntent::DirectSequential
         | PlaybackIntent::HlsSequential
         | PlaybackIntent::InternalProbe
         | PlaybackIntent::Background => 1,
@@ -686,24 +684,36 @@ mod tests {
 
     #[test]
     fn disk_backed_streaming_keeps_whole_file_wanted() {
-        // Streaming intents keep the whole file minimally wanted (priority 1) so
-        // the torrent never reports is_finished after just the forward window
-        // completes (which stalls read-ahead / idles the download). Downloads
-        // stay at 7.
+        // Blocking startup/seek/metadata requests use baseline 0 so libtorrent
+        // focuses peers and Endgame Mode on the blocking piece(s); active
+        // sequential playback restores baseline 1 so read-ahead continues and
+        // the torrent never falsely finishes mid-stream. Downloads stay at 7.
         assert_eq!(
             disk_backed_file_baseline_priority(PlaybackIntent::DirectInitial),
-            1
+            0
         );
         assert_eq!(
             disk_backed_file_baseline_priority(PlaybackIntent::DirectSeek),
-            1
+            0
         );
         assert_eq!(
             disk_backed_file_baseline_priority(PlaybackIntent::ContainerMetadata),
-            1
+            0
+        );
+        assert_eq!(
+            disk_backed_file_baseline_priority(PlaybackIntent::HlsInitial),
+            0
+        );
+        assert_eq!(
+            disk_backed_file_baseline_priority(PlaybackIntent::HlsSeek),
+            0
         );
         assert_eq!(
             disk_backed_file_baseline_priority(PlaybackIntent::DirectSequential),
+            1
+        );
+        assert_eq!(
+            disk_backed_file_baseline_priority(PlaybackIntent::HlsSequential),
             1
         );
         assert_eq!(
